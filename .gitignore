@@ -1,0 +1,9 @@
+# Segreti locali (contiene il tuo Bot Token e Chat ID Telegram)
+config.json
+.env
+
+# Log e cache Python
+monitor.log*
+__pycache__/
+*.py[cod]
+.pytest_cache/

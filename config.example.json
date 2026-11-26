@@ -1,0 +1,22 @@
+{
+  "url": "https://it.store.square-enix-games.com/final-fantasy-vii-revelation",
+  "check_interval_seconds": 22,
+  "jitter_seconds": 5,
+  "retailer_check_every_n_cycles": 3,
+  "alert_cooldown_seconds": 300,
+  "desktop_alert": {
+    "enabled": true,
+    "open_browser_automatically": true,
+    "sound_alarm": true,
+    "alarm_duration_seconds": 6,
+    "popup_window": true,
+    "windows_toast": true
+  },
+  "telegram": {
+    "enabled": false,
+    "bot_token": "INSERISCI_QUI_IL_TUO_BOT_TOKEN",
+    "chat_id": "INSERISCI_QUI_IL_TUO_CHAT_ID",
+    "interactive_commands": true,
+    "startup_notification": true
+  }
+}

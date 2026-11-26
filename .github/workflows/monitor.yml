@@ -1,0 +1,45 @@
+name: Monitor Collector FF VII Revelation PS5 (Ogni Ora)
+
+on:
+  schedule:
+    # Esegue automaticamente ogni ora al minuto 0 (24/7 gratis sui server GitHub, zero spam se esaurito)
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      invia_riepilogo_telegram:
+        description: "Invia un messaggio di riepilogo su Telegram anche se esaurito (usa per il primo test!)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ff7-revelation-collector-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-stores:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Installa dipendenze
+        run: pip install -r requirements.txt
+
+      - name: Controlla i 13 store PS5 (Invia alert SOLO se disponibile)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ inputs.invia_riepilogo_telegram }}" = "true" ]; then
+            python monitor.py --once --cloud --notify-summary
+          else
+            python monitor.py --once --cloud
+          fi
