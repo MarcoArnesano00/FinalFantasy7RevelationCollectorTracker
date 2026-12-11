@@ -4,6 +4,7 @@
   "jitter_seconds": 5,
   "retailer_check_every_n_cycles": 3,
   "alert_cooldown_seconds": 300,
+  "max_price_eur": 450.0,
   "desktop_alert": {
     "enabled": true,
     "open_browser_automatically": true,

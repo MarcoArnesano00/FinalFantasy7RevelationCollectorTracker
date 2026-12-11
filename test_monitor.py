@@ -415,10 +415,52 @@ def test_retailer_search_page_detects_amazon_captcha():
     assert "CAPTCHA" in res.status_label
 
 
-def test_missing_config_loads_all_13_default_stores(tmp_path: Path):
+def test_missing_config_loads_all_14_default_stores(tmp_path: Path):
     cfg = load_config(tmp_path / "non_existent_config.json")
     stores = get_configured_stores(cfg)
-    assert len(stores) == 13
+    assert len(stores) == 14
+    assert cfg["max_price_eur"] == 450.0
+
+
+def test_anti_scalper_max_price_filter_blocks_799_and_1099_allows_389_eur_and_349_gbp():
+    from monitor import CheckResult, enforce_max_price_filter, parse_price_to_eur
+
+    assert parse_price_to_eur("389,99 €") == 389.99
+    assert parse_price_to_eur("€799,90") == 799.90
+    assert parse_price_to_eur("1.099,00 €") == 1099.00
+    assert 410.0 <= (parse_price_to_eur("£349.99") or 0) <= 425.0
+
+    scalper_res = CheckResult(
+        available=True,
+        status_label="DROP RILEVATO!",
+        reason="Trovato a 799,90 €",
+        target_url="https://www.mbreseller.com/item",
+        store_name="MBReseller",
+        price="€799,90",
+    )
+    filtered = enforce_max_price_filter(scalper_res, 450.0)
+    assert filtered.available is False
+    assert "IGNORATO BAGARINO" in filtered.status_label
+
+    legit_res = CheckResult(
+        available=True,
+        status_label="DISPONIBILE ORA!",
+        reason="Listino ufficiale",
+        target_url=TARGET_URL,
+        store_name="Square Enix Store (Italia)",
+        price="389.99 EUR",
+    )
+    assert enforce_max_price_filter(legit_res, 450.0).available is True
+
+    uk_res = CheckResult(
+        available=True,
+        status_label="DISPONIBILE ORA!",
+        reason="Listino UK",
+        target_url="https://gb.store.square-enix-games.com/final-fantasy-vii-revelation",
+        store_name="Square Enix Store (UK)",
+        price="349.99 GBP",
+    )
+    assert enforce_max_price_filter(uk_res, 450.0).available is True
 
 
 def test_telegram_free_text_and_buttons_normalization():

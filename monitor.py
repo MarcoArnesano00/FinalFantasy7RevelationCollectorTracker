@@ -99,7 +99,7 @@ USER_AGENTS = [
     ),
 ]
 
-# Pulsanti di acquisto / preordine attivi (IT / EN / FR / DE)
+# Pulsanti di acquisto / preordine attivi (IT / EN / FR / DE / ES)
 IN_STOCK_BUTTON_PATTERNS = [
     r"\bpreordina\b",
     r"\bpre-ordina\b",
@@ -119,9 +119,13 @@ IN_STOCK_BUTTON_PATTERNS = [
     r"\bvorbestellen\b",
     r"\bin den warenkorb\b",
     r"\bjetzt kaufen\b",
+    r"\breservar(?:\s+ahora)?\b",
+    r"\bañadir a la cesta\b",
+    r"\bañadir al carrito\b",
+    r"\bcomprar ahora\b",
 ]
 
-# Indicatori di esaurito / lista d'attesa (IT / EN / FR / DE)
+# Indicatori di esaurito / lista d'attesa (IT / EN / FR / DE / ES)
 OUT_OF_STOCK_PATTERNS = [
     r"\btemporaneamente non disponibile\b",
     r"\bnon è al momento disponibile\b",
@@ -155,6 +159,10 @@ OUT_OF_STOCK_PATTERNS = [
     r"\bvorübergehend nicht verfügbar\b",
     r"\bnicht lieferbar\b",
     r"\bausverkauft\b",
+    r"\bagotad[oa]\b",
+    r"\bno disponible\b",
+    r"\btemporalmente no disponible\b",
+    r"\blista de espera\b",
 ]
 
 # Parole da escludere nei risultati di ricerca dei retailer (evita guide, vinili, colonne sonore, custodie)
@@ -218,6 +226,18 @@ DEFAULT_PLATFORM_KEYWORDS = [
     "playstation®5",
 ]
 
+DEFAULT_MAX_PRICE_EUR = 450.0
+
+CURRENCY_TO_EUR_RATE = {
+    "EUR": 1.0,
+    "€": 1.0,
+    "GBP": 1.19,
+    "£": 1.19,
+    "USD": 0.93,
+    "$": 0.93,
+    "US$": 0.93,
+}
+
 DEFAULT_STORES: List[Dict[str, Any]] = [
     {
         "id": "sqex_it",
@@ -252,57 +272,25 @@ DEFAULT_STORES: List[Dict[str, Any]] = [
         "enabled": True,
     },
     {
+        "id": "sqex_es",
+        "name": "Square Enix Store (Spagna)",
+        "url": "https://es.store.square-enix-games.com/final-fantasy-vii-revelation",
+        "type": "square_enix",
+        "priority": "high",
+        "enabled": True,
+    },
+    {
+        "id": "sqex_gb",
+        "name": "Square Enix Store (UK)",
+        "url": "https://gb.store.square-enix-games.com/final-fantasy-vii-revelation",
+        "type": "square_enix",
+        "priority": "high",
+        "enabled": True,
+    },
+    {
         "id": "amazon_it",
         "name": "Amazon Italia (PS5 Collector)",
         "url": "https://www.amazon.it/s?k=%22Final+Fantasy+VII+Revelation%22+Collector+PS5&i=videogames",
-        "type": "search_page",
-        "priority": "normal",
-        "enabled": True,
-    },
-    {
-        "id": "gamestop_it",
-        "name": "GameLife (ex GameStop Italia)",
-        "url": "https://www.gamelife.it/search?q=Final+Fantasy+VII+Revelation+Collector+PS5",
-        "type": "search_page",
-        "priority": "normal",
-        "enabled": True,
-    },
-    {
-        "id": "ps_direct_it",
-        "name": "PlayStation Direct Italia",
-        "url": "https://direct.playstation.com/it-it/search?q=Final+Fantasy+VII+Revelation+Collector",
-        "type": "search_page",
-        "priority": "normal",
-        "enabled": True,
-    },
-    {
-        "id": "mediaworld_it",
-        "name": "MediaWorld Italia",
-        "url": "https://www.mediaworld.it/it/search.html?query=Final%20Fantasy%20VII%20Revelation%20Collector%20PS5",
-        "type": "search_page",
-        "priority": "normal",
-        "enabled": True,
-    },
-    {
-        "id": "unieuro_it",
-        "name": "Unieuro Italia",
-        "url": "https://www.unieuro.it/online/cerca?q=Final+Fantasy+VII+Revelation+Collector+PS5",
-        "type": "search_page",
-        "priority": "normal",
-        "enabled": True,
-    },
-    {
-        "id": "gamesandmovies_it",
-        "name": "GamesAndMovies (Semprini)",
-        "url": "https://www.gamesandmovies.it/?s=Final+Fantasy+VII+Revelation+Collector+PS5&post_type=product",
-        "type": "search_page",
-        "priority": "normal",
-        "enabled": True,
-    },
-    {
-        "id": "eprice_it",
-        "name": "ePRICE Italia",
-        "url": "https://www.eprice.it/?qs=Final%20Fantasy%20VII%20Revelation%20Collector%20PS5",
         "type": "search_page",
         "priority": "normal",
         "enabled": True,
@@ -319,6 +307,46 @@ DEFAULT_STORES: List[Dict[str, Any]] = [
         "id": "amazon_de",
         "name": "Amazon Germania (Spedisce in IT)",
         "url": "https://www.amazon.de/s?k=%22Final+Fantasy+VII+Revelation%22+Collector+PS5&i=videogames",
+        "type": "search_page",
+        "priority": "normal",
+        "enabled": True,
+    },
+    {
+        "id": "amazon_es",
+        "name": "Amazon Spagna (Spedisce in IT)",
+        "url": "https://www.amazon.es/s?k=%22Final+Fantasy+VII+Revelation%22+Collector+PS5&i=videogames",
+        "type": "search_page",
+        "priority": "normal",
+        "enabled": True,
+    },
+    {
+        "id": "gamesandmovies_it",
+        "name": "GamesAndMovies (Semprini)",
+        "url": "https://www.gamesandmovies.it/?s=Final+Fantasy+VII+Revelation+Collector+PS5&post_type=product",
+        "type": "search_page",
+        "priority": "normal",
+        "enabled": True,
+    },
+    {
+        "id": "playasia",
+        "name": "Play-Asia (Multi-Language Import)",
+        "url": "https://www.play-asia.com/search/Final+Fantasy+VII+Revelation+Collector+PS5",
+        "type": "search_page",
+        "priority": "normal",
+        "enabled": True,
+    },
+    {
+        "id": "coolshop_de",
+        "name": "Coolshop Europa",
+        "url": "https://www.coolshop.de/s/?q=Final+Fantasy+VII+Revelation+Collector+PS5",
+        "type": "search_page",
+        "priority": "normal",
+        "enabled": True,
+    },
+    {
+        "id": "mbreseller_it",
+        "name": "MBReseller Italia (Filtro <=450€)",
+        "url": "https://www.mbreseller.com/?s=Final+Fantasy+VII+Revelation+Collector+PS5&post_type=product",
         "type": "search_page",
         "priority": "normal",
         "enabled": True,
@@ -596,6 +624,7 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
             "jitter_seconds": 5,
             "retailer_check_every_n_cycles": 3,
             "alert_cooldown_seconds": 300,
+            "max_price_eur": DEFAULT_MAX_PRICE_EUR,
             "stores": [dict(s) for s in DEFAULT_STORES],
             "desktop_alert": {
                 "enabled": True,
@@ -640,6 +669,65 @@ def get_configured_stores(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     if stores and isinstance(stores, list):
         return [s for s in stores if s.get("enabled", True)]
     return [dict(s) for s in DEFAULT_STORES]
+
+
+def parse_price_to_eur(price_str: Optional[str]) -> Optional[float]:
+    """
+    Estrae il valore numerico da una stringa prezzo (es. '389,99 €', '1.099,00 €', '£349.99', '349.99 GBP', 'US$ 399.99')
+    e lo converte approssimativamente in EUR per applicare il filtro anti-bagarini.
+    """
+    if not price_str:
+        return None
+    s = price_str.strip()
+    currency = "EUR"
+    upper = s.upper()
+    if "GBP" in upper or "£" in s:
+        currency = "GBP"
+    elif "USD" in upper or "US$" in upper or "$" in s:
+        currency = "USD"
+
+    m = re.search(r"((?:\d{1,3}(?:[.,]\d{3})+)|\d+)(?:([.,])(\d{1,2}))?", s)
+    if not m:
+        return None
+
+    int_part_raw = m.group(1)
+    dec_part = m.group(3)
+    int_clean = re.sub(r"[.,]", "", int_part_raw)
+    try:
+        val = float(f"{int_clean}.{dec_part}" if dec_part else int_clean)
+    except ValueError:
+        return None
+
+    rate = CURRENCY_TO_EUR_RATE.get(currency, 1.0)
+    return round(val * rate, 2)
+
+
+def enforce_max_price_filter(
+    result: CheckResult, max_price_eur: Optional[float]
+) -> CheckResult:
+    """Blocca automaticamente gli annunci sopra la soglia anti-bagarini (es. > 450 EUR)."""
+    if not result.available or not max_price_eur or max_price_eur <= 0:
+        return result
+    eur_val = parse_price_to_eur(result.price)
+    if eur_val is not None and eur_val > max_price_eur:
+        return CheckResult(
+            available=False,
+            status_label=f"IGNORATO BAGARINO ({result.price} > {int(max_price_eur)}€)",
+            reason=(
+                f"Trovato su {result.store_name} a {result.price} (~{eur_val:.0f} EUR), "
+                f"sopra il tetto massimo impostato di {max_price_eur:.0f} EUR."
+            ),
+            target_url=result.target_url,
+            store_name=result.store_name,
+            store_id=result.store_id,
+            http_status=result.http_status,
+            edition_name=result.edition_name,
+            price=result.price,
+            stock_qty=result.stock_qty,
+            follow_up_urls=result.follow_up_urls,
+            checked_at=result.checked_at,
+        )
+    return result
 
 
 def _matches_any(text: str, patterns: List[str]) -> Optional[str]:
@@ -1552,10 +1640,13 @@ def analyze_retailer_search_page(
         card_text = card.get_text(" ", strip=True)
         product_link = _extract_best_product_link(card, url)
 
-        price_match = re.search(
-            r"(?:€\s*\d{2,3}[.,]\d{2}|\d{2,3}[.,]\d{2}\s*€)", card_text
+        # Cattura tutti i prezzi nella card (inclusi migliaia es. 1.099,00 €, £349.99, US$ 399.99)
+        price_matches = re.findall(
+            r"(?:(?:US\$|€|£|\$)\s*(?:\d{1,3}(?:[.,]\d{3})+|\d{2,4})(?:[.,]\d{2})?|(?:\d{1,3}(?:[.,]\d{3})+|\d{2,4})[.,]\d{2}\s*(?:€|£|\$|EUR|GBP|USD))",
+            card_text,
+            flags=re.IGNORECASE,
         )
-        detected_price = price_match.group(0) if price_match else None
+        detected_price = price_matches[-1].strip() if price_matches else None
 
         oos_match = _matches_any(card_text, OUT_OF_STOCK_PATTERNS)
         if oos_match:
@@ -1876,9 +1967,12 @@ def check_single_store(store: Dict[str, Any], cfg: Dict[str, Any]) -> CheckResul
     target_keywords = cfg.get("target_keywords", DEFAULT_TARGET_KEYWORDS)
     platform_keywords = cfg.get("platform_keywords", DEFAULT_PLATFORM_KEYWORDS)
 
+    max_price_raw = cfg.get("max_price_eur", DEFAULT_MAX_PRICE_EUR)
+    max_price_eur = float(max_price_raw) if max_price_raw is not None else None
+
     if store_type == "search_page":
         status_code, html = fetch_page(url, timeout=9)
-        return analyze_retailer_search_page(
+        res_search = analyze_retailer_search_page(
             html=html,
             url=url,
             game_keywords=game_keywords,
@@ -1888,13 +1982,17 @@ def check_single_store(store: Dict[str, Any], cfg: Dict[str, Any]) -> CheckResul
             store_name=store_name,
             store_id=store_id,
         )
+        return enforce_max_price_filter(res_search, max_price_eur)
 
-    result = fetch_square_enix_with_variant(
-        url=url,
-        target_keywords=target_keywords,
-        platform_keywords=platform_keywords,
-        store_name=store_name,
-        store_id=store_id,
+    result = enforce_max_price_filter(
+        fetch_square_enix_with_variant(
+            url=url,
+            target_keywords=target_keywords,
+            platform_keywords=platform_keywords,
+            store_name=store_name,
+            store_id=store_id,
+        ),
+        max_price_eur,
     )
 
     if result.available:
@@ -1902,12 +2000,15 @@ def check_single_store(store: Dict[str, Any], cfg: Dict[str, Any]) -> CheckResul
 
     for sub_url in result.follow_up_urls[:2]:
         try:
-            sub_result = fetch_square_enix_with_variant(
-                url=sub_url,
-                target_keywords=target_keywords,
-                platform_keywords=platform_keywords,
-                store_name=store_name,
-                store_id=store_id,
+            sub_result = enforce_max_price_filter(
+                fetch_square_enix_with_variant(
+                    url=sub_url,
+                    target_keywords=target_keywords,
+                    platform_keywords=platform_keywords,
+                    store_name=store_name,
+                    store_id=store_id,
+                ),
+                max_price_eur,
             )
             if sub_result.available:
                 return sub_result
