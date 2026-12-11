@@ -1,7 +1,7 @@
-# Guida Cloud Gratis (Controllo Automatico Ogni Ora a PC Spento)
+# Guida Cloud Gratis (Controllo Automatico Ogni 10 Minuti a PC Spento)
 
 Il progetto è già configurato per girare **gratis al 100% su GitHub Actions** (senza carte di credito, a PC spento e senza consumare batteria sul telefono):
-- **Frequenza automatica:** ogni ora (`0 * * * *`) controlla in parallelo tutti i **13 siti** (Square Enix IT/EU/FR/DE via GraphQL + 9 rivenditori PS5).
+- **Frequenza automatica:** ogni 10 minuti (`*/10 * * * *`) controlla in parallelo tutti i **13 siti** (Square Enix IT/EU/FR/DE via GraphQL + 9 rivenditori PS5).
 - **Zero spam:** se è tutto esaurito non ti invia nulla; appena rileva disponibilità su almeno uno store, ti manda subito l'allarme su Telegram con prezzo, scorte e **pulsante diretto d'acquisto**.
 - **Massima sicurezza:** il repository Git locale è già inizializzato e `.gitignore` blocca `config.json`, così il tuo `bot_token` privato non viene mai caricato nel codice!
 

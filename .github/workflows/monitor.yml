@@ -1,9 +1,9 @@
-name: Monitor Collector FF VII Revelation PS5 (Ogni Ora)
+name: Monitor Collector FF VII Revelation PS5 (Ogni 10 Minuti)
 
 on:
   schedule:
-    # Esegue automaticamente ogni ora al minuto 0 (24/7 gratis sui server GitHub, zero spam se esaurito)
-    - cron: "0 * * * *"
+    # Esegue automaticamente ogni 10 minuti (24/7 gratis illimitato su repo Public GitHub, zero spam se esaurito)
+    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       invia_riepilogo_telegram:
