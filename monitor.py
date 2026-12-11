@@ -261,8 +261,8 @@ DEFAULT_STORES: List[Dict[str, Any]] = [
     },
     {
         "id": "gamestop_it",
-        "name": "GameStop / GameLife Italia",
-        "url": "https://www.gamestop.it/SearchResult/QuickSearch?q=Final+Fantasy+VII+Revelation+Collector+PS5",
+        "name": "GameLife (ex GameStop Italia)",
+        "url": "https://www.gamelife.it/search?q=Final+Fantasy+VII+Revelation+Collector+PS5",
         "type": "search_page",
         "priority": "normal",
         "enabled": True,
@@ -302,7 +302,7 @@ DEFAULT_STORES: List[Dict[str, Any]] = [
     {
         "id": "eprice_it",
         "name": "ePRICE Italia",
-        "url": "https://www.eprice.it/search?qs=Final%20Fantasy%20VII%20Revelation%20Collector%20PS5",
+        "url": "https://www.eprice.it/?qs=Final%20Fantasy%20VII%20Revelation%20Collector%20PS5",
         "type": "search_page",
         "priority": "normal",
         "enabled": True,
@@ -344,7 +344,7 @@ query ProductVariantsById($productId: Int!) {
                 warningLevel
               }
             }
-            prices {
+            prices(includeTax: true) {
               price {
                 currencyCode
                 value
