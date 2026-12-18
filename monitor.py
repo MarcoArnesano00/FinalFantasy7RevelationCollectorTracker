@@ -345,7 +345,7 @@ DEFAULT_STORES: List[Dict[str, Any]] = [
     },
     {
         "id": "mbreseller_it",
-        "name": "MBReseller Italia (Filtro <=450€)",
+        "name": "MBReseller Italia (Max 450€)",
         "url": "https://www.mbreseller.com/?s=Final+Fantasy+VII+Revelation+Collector+PS5&post_type=product",
         "type": "search_page",
         "priority": "normal",
@@ -530,6 +530,9 @@ class MonitorState:
         self.health_alerted: Dict[str, bool] = {}
         self.early_warning_last_sent: Dict[str, float] = {}
         self.active_early_warnings: Dict[str, set] = {}
+        self.telegram_configured: bool = False
+        self.telegram_startup_sent: bool = False
+        self.telegram_last_error: Optional[str] = None
         self.lock = threading.Lock()
 
     def update_result(self, res: CheckResult) -> Tuple[int, bool]:
@@ -2359,18 +2362,31 @@ class AlertDispatcher:
             try:
                 resp = requests.post(api_url, json=payload, timeout=12)
                 if resp.status_code == 200:
+                    with GLOBAL_STATE.lock:
+                        GLOBAL_STATE.telegram_last_error = None
                     return True
-                self.logger.error(
-                    "Errore Telegram sendMessage (%s): %s",
-                    resp.status_code,
-                    resp.text[:200],
-                )
+                err_msg = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                self.logger.error("Errore Telegram sendMessage (%s)", err_msg)
+                safe_print(f"[TELEGRAM ERROR] {err_msg}")
+                with GLOBAL_STATE.lock:
+                    GLOBAL_STATE.telegram_last_error = err_msg
+                # Paracadute: se Telegram rifiuta entità HTML (HTTP 400), riprova subito in testo semplice!
+                if resp.status_code == 400 and "parse_mode" in payload:
+                    plain_text = re.sub(r"<[^>]+>", "", html_text)
+                    fallback_payload = dict(payload)
+                    fallback_payload.pop("parse_mode", None)
+                    fallback_payload["text"] = html_lib.unescape(plain_text)
+                    fb_resp = requests.post(api_url, json=fallback_payload, timeout=12)
+                    if fb_resp.status_code == 200:
+                        with GLOBAL_STATE.lock:
+                            GLOBAL_STATE.telegram_last_error = None
+                        return True
             except Exception as exc:
-                self.logger.error(
-                    "Eccezione invio Telegram (tentativo %d/2): %s",
-                    attempt + 1,
-                    exc,
-                )
+                err_msg = f"Eccezione tentativo {attempt + 1}/2: {exc}"
+                self.logger.error("Eccezione invio Telegram (%s)", err_msg)
+                safe_print(f"[TELEGRAM ERROR] {err_msg}")
+                with GLOBAL_STATE.lock:
+                    GLOBAL_STATE.telegram_last_error = err_msg
             if attempt == 0:
                 time.sleep(1.5)
         return False
@@ -2786,6 +2802,9 @@ class CloudHealthHandler(BaseHTTPRequestHandler):
                 errs_snapshot = {
                     k: v for k, v in GLOBAL_STATE.consecutive_errors.items() if v > 0
                 }
+                tg_conf = GLOBAL_STATE.telegram_configured
+                tg_startup = GLOBAL_STATE.telegram_startup_sent
+                tg_err = GLOBAL_STATE.telegram_last_error
             payload = {
                 "status": "ok",
                 "uptime": GLOBAL_STATE.uptime_str(),
@@ -2793,6 +2812,9 @@ class CloudHealthHandler(BaseHTTPRequestHandler):
                 "last_check": GLOBAL_STATE.last_cycle_time,
                 "stores_monitored": len(GLOBAL_STATE.latest_results),
                 "sqex_it_healthy": sqex_it_errs == 0,
+                "telegram_configured": tg_conf,
+                "telegram_startup_sent": tg_startup,
+                "telegram_last_error": tg_err,
                 "active_errors": errs_snapshot,
             }
             body = json.dumps(payload).encode("utf-8")
@@ -2984,27 +3006,42 @@ def run_monitor_loop(
         port = int(os.environ.get("PORT", "8080"))
         start_cloud_web_server(port, logger)
 
+    tg_cfg = cfg.get("telegram", {})
+    tg_tok = str(tg_cfg.get("bot_token", "")).strip()
+    tg_cid = str(tg_cfg.get("chat_id", "")).strip()
+    tg_ready = bool(
+        tg_cfg.get("enabled", False)
+        and tg_tok
+        and tg_cid
+        and "INSERISCI_QUI" not in tg_tok
+        and "INSERISCI_QUI" not in tg_cid
+    )
+    with GLOBAL_STATE.lock:
+        GLOBAL_STATE.telegram_configured = tg_ready
+
     if (
         not once
-        and cfg.get("telegram", {}).get("enabled", False)
+        and tg_ready
     ):
-        if cfg.get("telegram", {}).get("interactive_commands", True):
+        if tg_cfg.get("interactive_commands", True):
             bot_controller = TelegramBotController(cfg, config_path, dispatcher, logger)
             bot_controller.start()
-        if cfg.get("telegram", {}).get("startup_notification", True):
+        if tg_cfg.get("startup_notification", True):
             mode_str = "Cloud 24/7 (Render/Server)" if is_cloud else "PC Windows"
             startup_html = (
                 f"🟢 <b>Radar Sniper Avviato ({mode_str})!</b>\n\n"
                 f"🎯 <b>Target:</b> Final Fantasy VII Revelation — Collector's Edition (PS5)\n"
                 f"🏪 <b>Store controllati:</b> {len(all_stores)} siti (6 Square Enix EU ogni ~{base_interval}s)\n"
-                f"🛡️ <b>Funzioni attive:</b> Carrello 1-Click, Raffica 3x, Pre-Restock, Autodiagnosi anti-403, Filtro <=450€\n\n"
+                f"🛡️ <b>Funzioni attive:</b> Carrello 1-Click, Raffica 3x, Pre-Restock, Autodiagnosi anti-403, Filtro max 450€\n\n"
                 f"👇 Usa i <b>pulsanti rapidi qui sotto</b> quando vuoi controllare:"
             )
-            threading.Thread(
-                target=dispatcher.send_telegram_message,
-                args=(startup_html, True),
-                daemon=True,
-            ).start()
+
+            def _send_startup() -> None:
+                ok = dispatcher.send_telegram_message(startup_html, True)
+                with GLOBAL_STATE.lock:
+                    GLOBAL_STATE.telegram_startup_sent = ok
+
+            threading.Thread(target=_send_startup, daemon=True).start()
 
     safe_print(
         f"{Fore.CYAN}====================================================================={Style.RESET_ALL}"
