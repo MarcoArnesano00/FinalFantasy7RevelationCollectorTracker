@@ -529,6 +529,7 @@ class MonitorState:
         self.consecutive_errors: Dict[str, int] = {}
         self.health_alerted: Dict[str, bool] = {}
         self.early_warning_last_sent: Dict[str, float] = {}
+        self.active_early_warnings: Dict[str, set] = {}
         self.lock = threading.Lock()
 
     def update_result(self, res: CheckResult) -> Tuple[int, bool]:
@@ -555,16 +556,35 @@ class MonitorState:
             self.health_alerted[store_id] = True
             return True
 
-    def should_send_early_warning(
-        self, warning_key: str, cooldown_seconds: int = 1800
-    ) -> bool:
+    def detect_new_early_warnings(
+        self,
+        store_id: str,
+        current_warnings: List[str],
+        is_baseline: bool = False,
+        cooldown_seconds: int = 1800,
+    ) -> List[str]:
+        """
+        Rileva SOLO le varianti passate davvero da 0 -> disponibile rispetto al ciclo precedente
+        (evita falsi avvisi ripetuti su varianti estere già stabilmente in stock al boot).
+        """
+        keyed = {w.split("(")[0].strip(): w for w in current_warnings}
+        current_keys = set(keyed.keys())
         now = time.time()
         with self.lock:
-            last = self.early_warning_last_sent.get(warning_key, 0.0)
-            if now - last >= cooldown_seconds:
-                self.early_warning_last_sent[warning_key] = now
-                return True
-            return False
+            if is_baseline or store_id not in self.active_early_warnings:
+                self.active_early_warnings[store_id] = current_keys
+                return []
+            prev_keys = self.active_early_warnings.get(store_id, set())
+            self.active_early_warnings[store_id] = current_keys
+            newly_added = current_keys - prev_keys
+            to_notify: List[str] = []
+            for k in sorted(newly_added):
+                cd_key = f"{store_id}|{k}"
+                last = self.early_warning_last_sent.get(cd_key, 0.0)
+                if now - last >= cooldown_seconds:
+                    self.early_warning_last_sent[cd_key] = now
+                    to_notify.append(keyed[k])
+            return to_notify
 
     def increment_cycle(self) -> int:
         with self.lock:
@@ -3091,39 +3111,29 @@ def run_monitor_loop(
                         f"  [{now_str}] [{s_name:<30}] {color}{result.status_label}{Style.RESET_ALL} - {result.reason}"
                     )
 
-                    # Segnale anticipatore Pre-Restock (es. Collector Xbox/Switch 2 o Deluxe PS5 su Square Enix)
+                    # Segnale anticipatore Pre-Restock (solo transizioni reali 0 -> disponibile in modalità continua)
                     if (
                         early_warning_enabled
-                        and result.early_warnings
+                        and not once
                         and cfg.get("telegram", {}).get("enabled", False)
                     ):
-                        # Sul ciclo #1 in modalità continua registra solo la baseline iniziale (zero falsi allarmi al boot)
-                        if not once and cycle_num == 1:
-                            for w in result.early_warnings:
-                                GLOBAL_STATE.should_send_early_warning(
-                                    f"{s_id}|{w.split('(')[0].strip()}",
-                                    cooldown_seconds=1800,
-                                )
-                        else:
-                            new_warnings = [
-                                w
-                                for w in result.early_warnings
-                                if GLOBAL_STATE.should_send_early_warning(
-                                    f"{s_id}|{w.split('(')[0].strip()}",
-                                    cooldown_seconds=1800,
-                                )
-                            ]
-                            if new_warnings:
-                                logger.info(
-                                    "SEGNALE PRE-RESTOCK su %s: %s",
-                                    s_name,
-                                    ", ".join(new_warnings),
-                                )
-                                threading.Thread(
-                                    target=dispatcher.send_early_warning_alert,
-                                    args=(result, new_warnings),
-                                    daemon=True,
-                                ).start()
+                        new_warnings = GLOBAL_STATE.detect_new_early_warnings(
+                            store_id=s_id,
+                            current_warnings=result.early_warnings,
+                            is_baseline=(cycle_num == 1),
+                            cooldown_seconds=1800,
+                        )
+                        if new_warnings:
+                            logger.info(
+                                "SEGNALE PRE-RESTOCK su %s: %s",
+                                s_name,
+                                ", ".join(new_warnings),
+                            )
+                            threading.Thread(
+                                target=dispatcher.send_early_warning_alert,
+                                args=(result, new_warnings),
+                                daemon=True,
+                            ).start()
 
             logger.info(
                 "Ciclo #%04d completato (%s, avvisi_errore=%d)",

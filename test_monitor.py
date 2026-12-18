@@ -607,3 +607,51 @@ def test_health_state_tracks_consecutive_errors_and_recovery():
     assert st.update_result(ok_res) == (0, False)
 
 
+def test_early_warning_is_strictly_edge_triggered_no_spam_on_persistent_stock():
+    from monitor import MonitorState
+
+    st = MonitorState()
+    # Ciclo 1 baseline: Germania ha già 387 copie Deluxe -> 0 avvisi
+    assert (
+        st.detect_new_early_warnings(
+            "sqex_de", ["PS5 + Deluxe Edition (Scorte: 387)"], is_baseline=True
+        )
+        == []
+    )
+    # Ciclo 2+: Germania ha ancora 386 copie Deluxe -> 0 avvisi (anche con cooldown=0!)
+    assert (
+        st.detect_new_early_warnings(
+            "sqex_de",
+            ["PS5 + Deluxe Edition (Scorte: 386)"],
+            is_baseline=False,
+            cooldown_seconds=0,
+        )
+        == []
+    )
+    # Ciclo 3: improvvisamente torna Xbox Collector's Edition da 0 -> 2 -> AVVISA!
+    fired = st.detect_new_early_warnings(
+        "sqex_de",
+        [
+            "PS5 + Deluxe Edition (Scorte: 386)",
+            "Xbox Series X/S + Collector's Edition (Scorte: 2)",
+        ],
+        is_baseline=False,
+        cooldown_seconds=1800,
+    )
+    assert fired == ["Xbox Series X/S + Collector's Edition (Scorte: 2)"]
+    # Ciclo 4: resta disponibile -> NON ripete l'avviso!
+    assert (
+        st.detect_new_early_warnings(
+            "sqex_de",
+            [
+                "PS5 + Deluxe Edition (Scorte: 386)",
+                "Xbox Series X/S + Collector's Edition (Scorte: 1)",
+            ],
+            is_baseline=False,
+            cooldown_seconds=0,
+        )
+        == []
+    )
+
+
+
