@@ -35,7 +35,7 @@ import time
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -424,7 +424,7 @@ query ProductVariantsByPath($path: String!) {
                     warningLevel
                   }
                 }
-                prices {
+                prices(includeTax: true) {
                   price {
                     currencyCode
                     value
@@ -486,6 +486,9 @@ class CheckResult:
     edition_name: str = "Collector's Edition PS5"
     price: Optional[str] = None
     stock_qty: Optional[int] = None
+    sku: Optional[str] = None
+    add_to_cart_url: Optional[str] = None
+    early_warnings: List[str] = field(default_factory=list)
     follow_up_urls: List[str] = field(default_factory=list)
     checked_at: str = field(
         default_factory=lambda: dt.datetime.now().strftime("%H:%M:%S")
@@ -515,7 +518,7 @@ class GraphQLAuthCacheEntry:
 
 
 class MonitorState:
-    """Stato condiviso per il Bot Telegram interattivo e la dashboard Cloud."""
+    """Stato condiviso per il Bot Telegram interattivo, Autodiagnosi e Dashboard Cloud."""
 
     def __init__(self) -> None:
         self.started_at = dt.datetime.now()
@@ -523,12 +526,45 @@ class MonitorState:
         self.last_cycle_time: Optional[str] = None
         self.latest_results: Dict[str, CheckResult] = {}
         self.graphql_cache: Dict[str, GraphQLAuthCacheEntry] = {}
+        self.consecutive_errors: Dict[str, int] = {}
+        self.health_alerted: Dict[str, bool] = {}
+        self.early_warning_last_sent: Dict[str, float] = {}
         self.lock = threading.Lock()
 
-    def update_result(self, res: CheckResult) -> None:
+    def update_result(self, res: CheckResult) -> Tuple[int, bool]:
+        """Aggiorna risultato e contatore errori consecutivi; ritorna (consecutive_errs, just_recovered)."""
         with self.lock:
             self.latest_results[res.store_id] = res
             self.last_cycle_time = dt.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+            if res.http_status >= 400:
+                errs = self.consecutive_errors.get(res.store_id, 0) + 1
+                self.consecutive_errors[res.store_id] = errs
+                return errs, False
+            was_alerted = self.health_alerted.get(res.store_id, False)
+            self.consecutive_errors[res.store_id] = 0
+            if was_alerted:
+                self.health_alerted[res.store_id] = False
+                return 0, True
+            return 0, False
+
+    def mark_health_alerted(self, store_id: str) -> bool:
+        """Segna uno store come già segnalato per errore; ritorna True solo la prima volta."""
+        with self.lock:
+            if self.health_alerted.get(store_id, False):
+                return False
+            self.health_alerted[store_id] = True
+            return True
+
+    def should_send_early_warning(
+        self, warning_key: str, cooldown_seconds: int = 1800
+    ) -> bool:
+        now = time.time()
+        with self.lock:
+            last = self.early_warning_last_sent.get(warning_key, 0.0)
+            if now - last >= cooldown_seconds:
+                self.early_warning_last_sent[warning_key] = now
+                return True
+            return False
 
     def increment_cycle(self) -> int:
         with self.lock:
@@ -620,11 +656,13 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
             "game_keywords": list(DEFAULT_GAME_KEYWORDS),
             "target_keywords": list(DEFAULT_TARGET_KEYWORDS),
             "platform_keywords": list(DEFAULT_PLATFORM_KEYWORDS),
-            "check_interval_seconds": 22,
+            "check_interval_seconds": 25,
             "jitter_seconds": 5,
-            "retailer_check_every_n_cycles": 3,
+            "retailer_check_every_n_cycles": 4,
             "alert_cooldown_seconds": 300,
             "max_price_eur": DEFAULT_MAX_PRICE_EUR,
+            "early_warning_enabled": True,
+            "health_alert_threshold": 3,
             "stores": [dict(s) for s in DEFAULT_STORES],
             "desktop_alert": {
                 "enabled": True,
@@ -640,6 +678,8 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
                 "chat_id": "INSERISCI_QUI_IL_TUO_CHAT_ID",
                 "interactive_commands": True,
                 "startup_notification": True,
+                "alert_burst_count": 3,
+                "alert_burst_delay_seconds": 3,
             },
         }
 
@@ -724,6 +764,9 @@ def enforce_max_price_filter(
             edition_name=result.edition_name,
             price=result.price,
             stock_qty=result.stock_qty,
+            sku=result.sku,
+            add_to_cart_url=result.add_to_cart_url,
+            early_warnings=result.early_warnings,
             follow_up_urls=result.follow_up_urls,
             checked_at=result.checked_at,
         )
@@ -913,6 +956,7 @@ def analyze_bigcommerce_graphql_variants(
 
     matched_variant: Optional[Dict[str, Any]] = None
     matched_labels: List[str] = []
+    early_warnings: List[str] = []
 
     for edge in variants_edges:
         node = edge.get("node") if isinstance(edge, dict) else None
@@ -949,7 +993,32 @@ def analyze_bigcommerce_graphql_variants(
         if has_edition and has_platform:
             matched_variant = node
             matched_labels = labels
-            break
+            continue
+
+        # Segnali anticipatori "Pre-Restock":
+        # 1) Collector's Edition per altra console (Xbox / Switch 2) tornata disponibile
+        # 2) Deluxe Edition PS5 tornata disponibile (attualmente a 0 scorte su IT)
+        is_other_collector = has_edition and not has_platform
+        is_ps5_deluxe = has_platform and ("deluxe" in joined_labels.lower())
+        if is_other_collector or is_ps5_deluxe:
+            v_purch = node.get("purchasable", node.get("isPurchasable", True))
+            v_inv = node.get("inventory")
+            v_in_stock = False
+            v_qty: Optional[int] = None
+            if isinstance(v_inv, dict):
+                v_in_stock = bool(v_inv.get("isInStock", False))
+                v_agg = v_inv.get("aggregated")
+                if isinstance(v_agg, dict) and v_agg.get("availableToSell") is not None:
+                    try:
+                        v_qty = int(v_agg["availableToSell"])
+                        if v_qty <= 0:
+                            v_in_stock = False
+                    except (ValueError, TypeError):
+                        pass
+            if bool(v_purch) and v_in_stock:
+                v_combo = " + ".join(labels) if labels else joined_labels
+                v_qty_txt = f" (Scorte: {v_qty})" if v_qty is not None else ""
+                early_warnings.append(f"{v_combo}{v_qty_txt}")
 
     if matched_variant is None:
         return CheckResult(
@@ -959,6 +1028,7 @@ def analyze_bigcommerce_graphql_variants(
             target_url=url,
             store_name=store_name,
             store_id=store_id,
+            early_warnings=early_warnings,
         )
 
     purchasable = matched_variant.get(
@@ -987,6 +1057,15 @@ def analyze_bigcommerce_graphql_variants(
         if p_val is not None:
             price_str = f"{p_val:.2f} {p_cur}" if isinstance(p_val, (int, float)) else f"{p_val} {p_cur}"
 
+    sku_val = str(matched_variant.get("sku") or "").strip() or None
+    parsed_origin = urllib.parse.urlparse(url)
+    add_to_cart_url: Optional[str] = None
+    if sku_val and parsed_origin.scheme and parsed_origin.netloc:
+        add_to_cart_url = (
+            f"{parsed_origin.scheme}://{parsed_origin.netloc}"
+            f"/cart.php?action=add&sku={urllib.parse.quote(sku_val)}"
+        )
+
     combo_label = " + ".join(matched_labels) if matched_labels else "PS5 + Collector's Edition"
     qty_info = f", Scorte: {qty}" if qty is not None else ""
     price_info = f", {price_str}" if price_str else ""
@@ -1002,6 +1081,9 @@ def analyze_bigcommerce_graphql_variants(
             edition_name=combo_label,
             price=price_str,
             stock_qty=qty,
+            sku=sku_val,
+            add_to_cart_url=add_to_cart_url,
+            early_warnings=early_warnings,
         )
 
     return CheckResult(
@@ -1014,6 +1096,9 @@ def analyze_bigcommerce_graphql_variants(
         edition_name=combo_label,
         price=price_str,
         stock_qty=qty,
+        sku=sku_val,
+        add_to_cart_url=add_to_cart_url,
+        early_warnings=early_warnings,
     )
 
 
@@ -2206,7 +2291,8 @@ class AlertDispatcher:
     TELEGRAM_REPLY_KEYBOARD = {
         "keyboard": [
             [{"text": "📊 Stato"}, {"text": "🔍 Controlla Ora"}],
-            [{"text": "🌐 Lista Siti"}, {"text": "🧪 Test Allarme"}],
+            [{"text": "🌐 Lista Siti"}, {"text": "🩺 Salute Radar"}],
+            [{"text": "🧪 Test Allarme"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -2218,6 +2304,7 @@ class AlertDispatcher:
         with_keyboard: bool = False,
         inline_button_url: Optional[str] = None,
         inline_button_label: str = "🛒 APRI SUBITO LA PAGINA D'ACQUISTO",
+        inline_buttons: Optional[List[List[Dict[str, str]]]] = None,
     ) -> bool:
         telegram_cfg = self.cfg.get("telegram", {})
         token = str(telegram_cfg.get("bot_token", "")).strip()
@@ -2237,7 +2324,9 @@ class AlertDispatcher:
             "parse_mode": "HTML",
             "disable_web_page_preview": False,
         }
-        if inline_button_url and inline_button_url.startswith("http"):
+        if inline_buttons:
+            payload["reply_markup"] = {"inline_keyboard": inline_buttons}
+        elif inline_button_url and inline_button_url.startswith("http"):
             payload["reply_markup"] = {
                 "inline_keyboard": [
                     [{"text": inline_button_label, "url": inline_button_url}]
@@ -2272,10 +2361,11 @@ class AlertDispatcher:
         if not token or "INSERISCI_QUI" in token:
             return
         commands = [
-            {"command": "status", "description": "Stato in tempo reale dei 13 store"},
+            {"command": "status", "description": "Stato in tempo reale dei 14 store"},
             {"command": "check", "description": "Controlla subito tutti i siti PS5"},
+            {"command": "salute", "description": "Autodiagnosi anti-cecità del radar"},
             {"command": "siti", "description": "Elenco link diretti monitorati"},
-            {"command": "test", "description": "Invia una notifica di prova"},
+            {"command": "test", "description": "Invia una notifica di prova (con 1-Click)"},
             {"command": "help", "description": "Mostra guida e comandi"},
         ]
         try:
@@ -2286,6 +2376,37 @@ class AlertDispatcher:
             )
         except Exception:
             pass
+
+    @staticmethod
+    def build_alert_inline_buttons(result: CheckResult) -> List[List[Dict[str, str]]]:
+        buttons: List[List[Dict[str, str]]] = []
+        if result.add_to_cart_url and result.add_to_cart_url.startswith("http"):
+            buttons.append(
+                [
+                    {
+                        "text": "⚡ AGGIUNGI AL CARRELLO (1 CLICK)",
+                        "url": result.add_to_cart_url,
+                    }
+                ]
+            )
+            buttons.append(
+                [
+                    {
+                        "text": f"🌐 APRI PAGINA {result.store_name.upper()}",
+                        "url": result.target_url,
+                    }
+                ]
+            )
+        elif result.target_url.startswith("http"):
+            buttons.append(
+                [
+                    {
+                        "text": f"🛒 APRI {result.store_name.upper()}",
+                        "url": result.target_url,
+                    }
+                ]
+            )
+        return buttons
 
     def send_telegram_alert(self, result: CheckResult, is_test: bool = False) -> bool:
         prefix = "🧪 <b>[MESSAGGIO DI PROVA]</b>\n" if is_test else ""
@@ -2299,23 +2420,80 @@ class AlertDispatcher:
             if result.stock_qty is not None
             else ""
         )
+        sku_line = (
+            f"\n🏷 <b>SKU:</b> <code>{html_lib.escape(result.sku)}</code>"
+            if result.sku
+            else ""
+        )
         now_str = dt.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        buttons = self.build_alert_inline_buttons(result)
 
         text = (
             f"{prefix}🚨 <b>COLLECTOR'S EDITION PS5 DISPONIBILE!</b> 🚨\n\n"
             f"🏪 <b>Store:</b> {html_lib.escape(result.store_name)}\n"
             f"🎮 <b>Prodotto:</b> Final Fantasy VII Revelation ({html_lib.escape(result.edition_name)})\n"
             f"✅ <b>Stato:</b> {html_lib.escape(result.status_label)}\n"
-            f"ℹ️ <b>Dettaglio:</b> {html_lib.escape(result.reason)}{price_line}{qty_line}\n"
+            f"ℹ️ <b>Dettaglio:</b> {html_lib.escape(result.reason)}{price_line}{qty_line}{sku_line}\n"
             f"🕒 <b>Ora:</b> {now_str}\n\n"
-            f"👉 <a href=\"{html_lib.escape(result.target_url)}\"><b>APRI SUBITO LA PAGINA D'ACQUISTO</b></a>\n"
-            f"{html_lib.escape(result.target_url)}"
+            f"⚡ <i>Usa il bottone 1-Click qui sotto per metterla subito nel carrello!</i>"
+        )
+        ok = self.send_telegram_message(text, inline_buttons=buttons)
+
+        # Raffica 3x SOLO sui veri drop (non in modalità test) per assicurarti di sentire il telefono!
+        telegram_cfg = self.cfg.get("telegram", {})
+        burst_count = int(telegram_cfg.get("alert_burst_count", 3))
+        burst_delay = float(telegram_cfg.get("alert_burst_delay_seconds", 3))
+        if not is_test and burst_count > 1:
+            for idx in range(2, min(burst_count, 5) + 1):
+                time.sleep(max(1.0, burst_delay))
+                short_text = (
+                    f"{'🚨' * idx} <b>[RICHIAMO {idx}/{burst_count}] COLLECTOR'S EDITION PS5 DISPONIBILE!</b>\n"
+                    f"🏪 <b>{html_lib.escape(result.store_name)}</b>"
+                    f"{' — ' + html_lib.escape(result.price) if result.price else ''}"
+                    f"{f' (Scorte: {result.stock_qty})' if result.stock_qty is not None else ''}\n"
+                    f"👇 Tocca subito per completare il checkout!"
+                )
+                self.send_telegram_message(short_text, inline_buttons=buttons)
+
+        return ok
+
+    def send_early_warning_alert(
+        self, result: CheckResult, variants_list: List[str]
+    ) -> bool:
+        joined = "\n".join(f"• <b>{html_lib.escape(v)}</b>" for v in variants_list)
+        text = (
+            f"⚠️ <b>SEGNALE PRE-RESTOCK RILEVATO!</b> ⚠️\n\n"
+            f"🏪 <b>Store:</b> {html_lib.escape(result.store_name)}\n"
+            f"👀 Varianti collegate appena tornate in stock:\n{joined}\n\n"
+            f"💡 <i>Spesso Square Enix aggiorna le edizioni una dopo l'altra: "
+            f"fai subito login sullo store e tieni d'occhio la <b>PS5 Collector's Edition</b> nei prossimi minuti!</i>"
         )
         return self.send_telegram_message(
             text,
             inline_button_url=result.target_url,
-            inline_button_label=f"🛒 APRI {result.store_name.upper()}",
+            inline_button_label=f"🌐 APRI {result.store_name.upper()}",
         )
+
+    def send_health_alert(
+        self, result: CheckResult, consecutive_errors: int, recovered: bool = False
+    ) -> bool:
+        if recovered:
+            text = (
+                f"💚 <b>RADAR RIPRISTINATO!</b>\n\n"
+                f"🏪 <b>{html_lib.escape(result.store_name)}</b> è tornato a rispondere regolarmente (<code>HTTP {result.http_status}</code>).\n"
+                f"🔍 Monitoraggio PS5 Collector's Edition nuovamente operativo al 100%!"
+            )
+            return self.send_telegram_message(text)
+
+        text = (
+            f"🩺 <b>ALLARME SALUTE RADAR (ANTI-CECITÀ)</b> ⚠️\n\n"
+            f"🏪 <b>Store:</b> {html_lib.escape(result.store_name)}\n"
+            f"❌ <b>Fallimenti consecutivi:</b> {consecutive_errors}\n"
+            f"ℹ️ <b>Ultimo stato:</b> {html_lib.escape(result.status_label)} (<code>HTTP {result.http_status}</code>)\n"
+            f"📝 {html_lib.escape(result.reason)}\n\n"
+            f"<i>Il radar continuerà a riprovare in automatico e ti avviserà appena torna operativo.</i>"
+        )
+        return self.send_telegram_message(text)
 
 
 class TelegramBotController(threading.Thread):
@@ -2421,6 +2599,8 @@ class TelegramBotController(threading.Thread):
             return stripped
         if "stato" in lower or lower == "status":
             return "/status"
+        if "salute" in lower or lower == "health":
+            return "/salute"
         if "controlla" in lower or lower in ("check", "verifica"):
             return "/check"
         if "lista siti" in lower or lower in ("siti", "store", "negozi"):
@@ -2436,15 +2616,43 @@ class TelegramBotController(threading.Thread):
 
         if cmd in ("/start", "/help"):
             help_msg = (
-                "🤖 <b>Monitor Collector's Edition FF VII Revelation (PS5)</b>\n\n"
+                "🤖 <b>Radar Sniper FF VII Revelation Collector's Edition (PS5)</b>\n\n"
                 "Comandi disponibili dal tuo smartphone:\n"
-                "• /status — Stato in tempo reale di tutti gli store e uptime\n"
+                "• /status — Stato in tempo reale dei 14 store e uptime\n"
                 "• /check — Forza un controllo parallelo immediato su tutti gli store\n"
+                "• /salute — Autodiagnosi anti-cecità (errori/403 e stato Square Enix)\n"
                 "• /siti — Elenco completo dei siti monitorati con link diretti\n"
                 "• /add <code>Nome URL</code> — Aggiunge un nuovo link da monitorare\n"
-                "• /test — Invia una notifica di prova"
+                "• /test — Invia una notifica di prova con pulsante Carrello 1-Click"
             )
             self.dispatcher.send_telegram_message(help_msg, with_keyboard=True)
+
+        elif cmd in ("/salute", "/health"):
+            with GLOBAL_STATE.lock:
+                errs = dict(GLOBAL_STATE.consecutive_errors)
+                results = dict(GLOBAL_STATE.latest_results)
+                cycles = GLOBAL_STATE.total_cycles
+                last_time = GLOBAL_STATE.last_cycle_time or "In corso..."
+            sqex_ids = [k for k in results if k.startswith("sqex_")]
+            healthy_sqex = sum(1 for k in sqex_ids if errs.get(k, 0) == 0)
+            lines = [
+                "🩺 <b>AUTODIAGNOSI SALUTE RADAR</b>",
+                f"⏱ <b>Uptime:</b> {GLOBAL_STATE.uptime_str()}",
+                f"🔄 <b>Cicli completati:</b> {cycles}",
+                f"🕒 <b>Ultimo check:</b> {last_time}",
+                f"🏪 <b>Square Enix Store sani:</b> {healthy_sqex}/{len(sqex_ids) or 6}\n",
+            ]
+            any_err = False
+            for sid, count in errs.items():
+                if count > 0:
+                    any_err = True
+                    r = results.get(sid)
+                    name = r.store_name if r else sid
+                    st = r.status_label if r else "Errore"
+                    lines.append(f"⚠️ <b>{html_lib.escape(name)}</b>: {count} errori di fila ({html_lib.escape(st)})")
+            if not any_err:
+                lines.append("💚 <b>Tutti gli store controllati rispondono senza blocchi Cloudflare!</b>")
+            self.dispatcher.send_telegram_message("\n".join(lines), with_keyboard=True)
 
         elif cmd == "/status":
             with GLOBAL_STATE.lock:
@@ -2524,32 +2732,48 @@ class TelegramBotController(threading.Thread):
             )
 
         elif cmd == "/test":
+            base_url = self.cfg.get(
+                "url",
+                "https://it.store.square-enix-games.com/final-fantasy-vii-revelation",
+            )
             dummy = CheckResult(
                 available=True,
                 status_label="TEST DA SMARTPHONE OK",
-                reason="Hai richiesto una prova con il comando /test da Telegram.",
-                target_url=self.cfg.get(
-                    "url",
-                    "https://it.store.square-enix-games.com/final-fantasy-vii-revelation",
-                ),
-                store_name="Test Interattivo Telegram",
+                reason="Prova completata con bottone diretto Aggiungi al Carrello 1-Click.",
+                target_url=base_url,
+                store_name="Square Enix Store (Italia)",
                 price="389.99 EUR",
-                stock_qty=1,
+                stock_qty=2,
+                sku="SFF735FE04",
+                add_to_cart_url="https://it.store.square-enix-games.com/cart.php?action=add&sku=SFF735FE04",
             )
             self.dispatcher.send_telegram_alert(dummy, is_test=True)
 
 
 class CloudHealthHandler(BaseHTTPRequestHandler):
-    """Server HTTP leggero per Cloud 24/7 (Render / Koyeb / UptimeRobot) e Dashboard mobile."""
+    """Server HTTP multi-thread per Cloud 24/7 (Render / Koyeb / cron-job.org) e Dashboard mobile."""
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        """Supporta i ping HEAD di Render.com, UptimeRobot e cron-job.org."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path.startswith("/health"):
+            with GLOBAL_STATE.lock:
+                sqex_it_errs = GLOBAL_STATE.consecutive_errors.get("sqex_it", 0)
+                errs_snapshot = {
+                    k: v for k, v in GLOBAL_STATE.consecutive_errors.items() if v > 0
+                }
             payload = {
                 "status": "ok",
                 "uptime": GLOBAL_STATE.uptime_str(),
                 "cycles": GLOBAL_STATE.total_cycles,
                 "last_check": GLOBAL_STATE.last_cycle_time,
                 "stores_monitored": len(GLOBAL_STATE.latest_results),
+                "sqex_it_healthy": sqex_it_errs == 0,
+                "active_errors": errs_snapshot,
             }
             body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
@@ -2623,10 +2847,10 @@ class CloudHealthHandler(BaseHTTPRequestHandler):
 
 
 def start_cloud_web_server(port: int, logger: logging.Logger) -> None:
-    server = HTTPServer(("0.0.0.0", port), CloudHealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), CloudHealthHandler)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
-    logger.info("Server Cloud / Dashboard attivo sulla porta %d", port)
+    logger.info("Server Cloud / Dashboard multi-thread attivo sulla porta %d", port)
 
 
 def interactive_telegram_setup(config_path: Path = DEFAULT_CONFIG_PATH) -> int:
@@ -2729,10 +2953,12 @@ def run_monitor_loop(
     dispatcher = AlertDispatcher(cfg, logger, cloud_mode=is_cloud)
     all_stores = get_configured_stores(cfg)
 
-    base_interval = int(cfg.get("check_interval_seconds", 22))
+    base_interval = int(cfg.get("check_interval_seconds", 25))
     jitter = int(cfg.get("jitter_seconds", 5))
-    retailer_every_n = max(1, int(cfg.get("retailer_check_every_n_cycles", 3)))
+    retailer_every_n = max(1, int(cfg.get("retailer_check_every_n_cycles", 4)))
     cooldown = int(cfg.get("alert_cooldown_seconds", 300))
+    early_warning_enabled = bool(cfg.get("early_warning_enabled", True))
+    health_alert_threshold = max(1, int(cfg.get("health_alert_threshold", 3)))
 
     if not once and (is_cloud or os.environ.get("PORT")):
         port = int(os.environ.get("PORT", "8080"))
@@ -2746,13 +2972,13 @@ def run_monitor_loop(
             bot_controller = TelegramBotController(cfg, config_path, dispatcher, logger)
             bot_controller.start()
         if cfg.get("telegram", {}).get("startup_notification", True):
-            mode_str = "Cloud 24/7" if is_cloud else "PC Windows"
+            mode_str = "Cloud 24/7 (Render/Server)" if is_cloud else "PC Windows"
             startup_html = (
-                f"🟢 <b>Monitor Collector's Edition Avviato ({mode_str})!</b>\n\n"
+                f"🟢 <b>Radar Sniper Avviato ({mode_str})!</b>\n\n"
                 f"🎯 <b>Target:</b> Final Fantasy VII Revelation — Collector's Edition (PS5)\n"
-                f"🏪 <b>Store controllati:</b> {len(all_stores)} siti (Square Enix IT/EU/FR/DE ogni ~{base_interval}s)\n"
-                f"🔕 <i>Nessuno spam: ti invierò un allarme istantaneo solo se torna davvero disponibile!</i>\n\n"
-                f"👇 Usa i <b>pulsanti rapidi qui sotto</b> (o scrivi /status o /check) quando vuoi verificare:"
+                f"🏪 <b>Store controllati:</b> {len(all_stores)} siti (6 Square Enix EU ogni ~{base_interval}s)\n"
+                f"🛡️ <b>Funzioni attive:</b> Carrello 1-Click, Raffica 3x, Pre-Restock, Autodiagnosi anti-403, Filtro <=450€\n\n"
+                f"👇 Usa i <b>pulsanti rapidi qui sotto</b> quando vuoi controllare:"
             )
             threading.Thread(
                 target=dispatcher.send_telegram_message,
@@ -2815,10 +3041,33 @@ def run_monitor_loop(
             errors_in_cycle = 0
 
             for result in results:
-                GLOBAL_STATE.update_result(result)
+                consecutive_errs, just_recovered = GLOBAL_STATE.update_result(result)
                 s_id = result.store_id
                 s_name = result.store_name
                 now_str = result.checked_at
+                is_sqex_priority = s_id.startswith("sqex_")
+
+                # Autodiagnosi anti-cecità sugli Square Enix Store prioritari
+                if not once and is_sqex_priority and cfg.get("telegram", {}).get("enabled", False):
+                    if consecutive_errs >= health_alert_threshold:
+                        if GLOBAL_STATE.mark_health_alerted(s_id):
+                            logger.warning(
+                                "Health-Alert inviato per %s (%d errori consecutivi)",
+                                s_name,
+                                consecutive_errs,
+                            )
+                            threading.Thread(
+                                target=dispatcher.send_health_alert,
+                                args=(result, consecutive_errs, False),
+                                daemon=True,
+                            ).start()
+                    elif just_recovered:
+                        logger.info("Health-Recovery inviato per %s", s_name)
+                        threading.Thread(
+                            target=dispatcher.send_health_alert,
+                            args=(result, 0, True),
+                            daemon=True,
+                        ).start()
 
                 if result.available:
                     safe_print(
@@ -2828,7 +3077,7 @@ def run_monitor_loop(
                         "DISPONIBILE su %s! %s (%s)",
                         s_name,
                         result.reason,
-                        result.target_url,
+                        result.add_to_cart_url or result.target_url,
                     )
                     last_t = last_alert_by_store.get(s_id, 0.0)
                     if time.time() - last_t >= cooldown:
@@ -2841,6 +3090,40 @@ def run_monitor_loop(
                     safe_print(
                         f"  [{now_str}] [{s_name:<30}] {color}{result.status_label}{Style.RESET_ALL} - {result.reason}"
                     )
+
+                    # Segnale anticipatore Pre-Restock (es. Collector Xbox/Switch 2 o Deluxe PS5 su Square Enix)
+                    if (
+                        early_warning_enabled
+                        and result.early_warnings
+                        and cfg.get("telegram", {}).get("enabled", False)
+                    ):
+                        # Sul ciclo #1 in modalità continua registra solo la baseline iniziale (zero falsi allarmi al boot)
+                        if not once and cycle_num == 1:
+                            for w in result.early_warnings:
+                                GLOBAL_STATE.should_send_early_warning(
+                                    f"{s_id}|{w.split('(')[0].strip()}",
+                                    cooldown_seconds=1800,
+                                )
+                        else:
+                            new_warnings = [
+                                w
+                                for w in result.early_warnings
+                                if GLOBAL_STATE.should_send_early_warning(
+                                    f"{s_id}|{w.split('(')[0].strip()}",
+                                    cooldown_seconds=1800,
+                                )
+                            ]
+                            if new_warnings:
+                                logger.info(
+                                    "SEGNALE PRE-RESTOCK su %s: %s",
+                                    s_name,
+                                    ", ".join(new_warnings),
+                                )
+                                threading.Thread(
+                                    target=dispatcher.send_early_warning_alert,
+                                    args=(result, new_warnings),
+                                    daemon=True,
+                                ).start()
 
             logger.info(
                 "Ciclo #%04d completato (%s, avvisi_errore=%d)",
@@ -2930,11 +3213,13 @@ def main() -> int:
         fake_result = CheckResult(
             available=True,
             status_label="DISPONIBILE ORA! (SIMULAZIONE)",
-            reason="Test completo del sistema di allarme Multi-Store (Browser + Suono + Popup + Telegram).",
+            reason="Test completo del sistema di allarme Multi-Store (Carrello 1-Click + Browser + Suono + Popup + Telegram).",
             target_url=cfg["url"],
             store_name="Square Enix Store (Italia)",
             price="389.99 EUR",
             stock_qty=3,
+            sku="SFF735FE04",
+            add_to_cart_url="https://it.store.square-enix-games.com/cart.php?action=add&sku=SFF735FE04",
         )
         dispatcher.trigger_all(fake_result, is_test=True)
         safe_print(f"{Fore.GREEN}Test completato!{Style.RESET_ALL}")

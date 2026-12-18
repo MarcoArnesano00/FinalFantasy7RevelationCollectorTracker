@@ -469,6 +469,10 @@ def test_telegram_free_text_and_buttons_normalization():
     assert TelegramBotController.normalize_user_input_to_command("Ciao") == "/help"
     assert TelegramBotController.normalize_user_input_to_command("📊 Stato") == "/status"
     assert (
+        TelegramBotController.normalize_user_input_to_command("🩺 Salute Radar")
+        == "/salute"
+    )
+    assert (
         TelegramBotController.normalize_user_input_to_command("🔍 Controlla Ora")
         == "/check"
     )
@@ -484,4 +488,122 @@ def test_telegram_free_text_and_buttons_normalization():
         TelegramBotController.normalize_user_input_to_command("/add Foo https://bar")
         == "/add Foo https://bar"
     )
+
+
+def test_graphql_extracts_1click_cart_url_and_early_warning_signals():
+    """Verifica estrazione SKU -> cart.php?action=add&sku=... e segnali anticipatori Pre-Restock."""
+    from monitor import AlertDispatcher
+
+    gql_payload = {
+        "data": {
+            "allVariants": {
+                "product": {
+                    "variants": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "sku": "SFF735FE04",
+                                    "purchasable": True,
+                                    "inventory": {
+                                        "isInStock": False,
+                                        "aggregated": {"availableToSell": 0},
+                                    },
+                                    "prices": {"price": {"currencyCode": "EUR", "value": 389.99}},
+                                    "options": {
+                                        "edges": [
+                                            {"node": {"values": {"edges": [{"node": {"label": "PS5"}}]}}},
+                                            {"node": {"values": {"edges": [{"node": {"label": "Collector's Edition"}}]}}},
+                                        ]
+                                    },
+                                }
+                            },
+                            {
+                                "node": {
+                                    "sku": "SFF73SFE04",
+                                    "purchasable": True,
+                                    "inventory": {
+                                        "isInStock": True,
+                                        "aggregated": {"availableToSell": 2},
+                                    },
+                                    "prices": {"price": {"currencyCode": "EUR", "value": 389.99}},
+                                    "options": {
+                                        "edges": [
+                                            {"node": {"values": {"edges": [{"node": {"label": "Xbox Series X/S"}}]}}},
+                                            {"node": {"values": {"edges": [{"node": {"label": "Collector's Edition"}}]}}},
+                                        ]
+                                    },
+                                }
+                            },
+                            {
+                                "node": {
+                                    "sku": "SFF73NFE03",
+                                    "purchasable": True,
+                                    "inventory": {
+                                        "isInStock": True,
+                                        "aggregated": {"availableToSell": 8},
+                                    },
+                                    "prices": {"price": {"currencyCode": "EUR", "value": 109.99}},
+                                    "options": {
+                                        "edges": [
+                                            {"node": {"values": {"edges": [{"node": {"label": "Nintendo Switch 2"}}]}}},
+                                            {"node": {"values": {"edges": [{"node": {"label": "Deluxe Edition"}}]}}},
+                                        ]
+                                    },
+                                }
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    res = analyze_bigcommerce_graphql_variants(
+        gql_payload, TARGET_URL, "Square Enix Store (Italia)", "sqex_it"
+    )
+    assert res is not None
+    assert res.available is False
+    assert res.sku == "SFF735FE04"
+    assert (
+        res.add_to_cart_url
+        == "https://it.store.square-enix-games.com/cart.php?action=add&sku=SFF735FE04"
+    )
+    # Deve segnalare Xbox Collector's Edition ma NON Switch 2 Deluxe Edition (già in stock)
+    assert len(res.early_warnings) == 1
+    assert "Xbox Series X/S" in res.early_warnings[0]
+
+    buttons = AlertDispatcher.build_alert_inline_buttons(res)
+    assert len(buttons) == 2
+    assert "1 CLICK" in buttons[0][0]["text"]
+    assert buttons[0][0]["url"] == res.add_to_cart_url
+
+
+def test_health_state_tracks_consecutive_errors_and_recovery():
+    from monitor import CheckResult, MonitorState
+
+    st = MonitorState()
+    err_res = CheckResult(
+        available=False,
+        status_label="PROTEZIONE / RATE LIMIT (403)",
+        reason="HTTP 403",
+        target_url=TARGET_URL,
+        store_id="sqex_it",
+        http_status=403,
+    )
+    ok_res = CheckResult(
+        available=False,
+        status_label="ESAURITO",
+        reason="OK",
+        target_url=TARGET_URL,
+        store_id="sqex_it",
+        http_status=200,
+    )
+    assert st.update_result(err_res) == (1, False)
+    assert st.update_result(err_res) == (2, False)
+    assert st.update_result(err_res) == (3, False)
+    assert st.mark_health_alerted("sqex_it") is True
+    assert st.mark_health_alerted("sqex_it") is False
+    # Quando torna 200 OK deve segnalare just_recovered=True una sola volta
+    assert st.update_result(ok_res) == (0, True)
+    assert st.update_result(ok_res) == (0, False)
+
 
